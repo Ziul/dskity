@@ -53,6 +53,19 @@ def add_span_attributes(**kwargs) -> None:
                 span.set_attribute(key, value)
 
 
+def _add_http_client_module_attribute(span: trace.Span, _request: object) -> None:
+    """Tag an outbound HTTP span with the module handling the current request."""
+    module_name = get_trace_module_name()
+    if module_name and span and span.is_recording():
+        span.set_attribute("service.module", module_name)
+
+
+async def _add_async_http_client_module_attribute(
+    span: trace.Span, request: object
+) -> None:
+    _add_http_client_module_attribute(span, request)
+
+
 def initialize_tracer(config: DSkitySettings) -> None:
     """
     Initializes the OpenTelemetry tracer provider with OTLP exporter and batch span processor.
@@ -136,6 +149,7 @@ def install_request_id_middleware(app: FastAPI) -> None:
             **{
                 "http.request.x_request_id": request_id,
                 "http.request.module": module_name,
+                "service.module": module_name,
                 "http.method": request.method,
                 "http.url.path": request.url.path,
             }
@@ -169,7 +183,11 @@ def initialize_instrumentation(config: DSkitySettings | None = None) -> None:
     tp = trace.get_tracer_provider()
 
     try:
-        HTTPXClientInstrumentor().instrument(tracer_provider=tp)
+        HTTPXClientInstrumentor().instrument(
+            tracer_provider=tp,
+            request_hook=_add_http_client_module_attribute,
+            async_request_hook=_add_async_http_client_module_attribute,
+        )
         logger.debug("HTTPX instrumentation initialized")
     except Exception as e:
         logger.warning("Failed to initialize HTTPX instrumentation: %s", e)

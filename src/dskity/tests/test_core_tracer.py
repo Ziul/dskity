@@ -1,6 +1,7 @@
 """Tests for OpenTelemetry tracer initialization and middleware."""
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import Mock, patch
 
 import pytest
@@ -11,9 +12,12 @@ from opentelemetry import trace
 from dskity.config.settings import CommonSettings, DSkitySettings, OtelSettings
 from dskity.request_id import install_request_id
 from dskity.tracer import (
+    _add_async_http_client_module_attribute,
+    _add_http_client_module_attribute,
     add_span_attributes,
     get_trace_module_name,
     get_trace_request_id,
+    initialize_instrumentation,
     initialize_tracer,
     install_trace_middleware,
     set_trace_module_name,
@@ -60,6 +64,52 @@ def test_context_vars_module_name() -> None:
     
     set_trace_module_name(None)
     assert get_trace_module_name() is None
+
+
+def test_http_client_hook_adds_current_module_to_span() -> None:
+    span = Mock()
+    span.is_recording.return_value = True
+    set_trace_module_name("person")
+
+    try:
+        _add_http_client_module_attribute(span, Mock())
+    finally:
+        set_trace_module_name(None)
+
+    span.set_attribute.assert_called_once_with("service.module", "person")
+
+
+def test_async_http_client_hook_adds_current_module_to_span() -> None:
+    span = Mock()
+    span.is_recording.return_value = True
+    set_trace_module_name("person")
+
+    try:
+        asyncio.run(_add_async_http_client_module_attribute(span, Mock()))
+    finally:
+        set_trace_module_name(None)
+
+    span.set_attribute.assert_called_once_with("service.module", "person")
+
+
+def test_http_client_hook_skips_span_without_current_module() -> None:
+    span = Mock()
+    span.is_recording.return_value = True
+    set_trace_module_name(None)
+
+    _add_http_client_module_attribute(span, Mock())
+
+    span.set_attribute.assert_not_called()
+
+
+def test_initialize_instrumentation_registers_module_hooks() -> None:
+    with patch("dskity.tracer.HTTPXClientInstrumentor") as instrumentor_class:
+        initialize_instrumentation()
+
+    instrumentor_class.return_value.instrument.assert_called_once()
+    kwargs = instrumentor_class.return_value.instrument.call_args.kwargs
+    assert kwargs["request_hook"] is _add_http_client_module_attribute
+    assert kwargs["async_request_hook"] is _add_async_http_client_module_attribute
 
 
 def test_initialize_tracer_with_config() -> None:
@@ -181,6 +231,40 @@ def test_middleware_extracts_module_name_from_api_path() -> None:
     
     assert resp.status_code == 200
     assert resp.json()["module"] == "person"
+
+
+def test_middleware_adds_module_to_server_span() -> None:
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    app = FastAPI()
+    install_request_id(app)
+    install_trace_middleware(app)
+    app.state.enabled_modules = [FakeModule("person")]
+
+    @app.get("/person/list")
+    def person_list():
+        return {"ok": True}
+
+    FastAPIInstrumentor.instrument_app(app, tracer_provider=provider)
+    try:
+        response = TestClient(app).get("/person/list")
+    finally:
+        FastAPIInstrumentor.uninstrument_app(app)
+
+    assert response.status_code == 200
+    server_span = next(
+        span for span in exporter.get_finished_spans() if span.kind.name == "SERVER"
+    )
+    assert server_span.attributes["service.module"] == "person"
 
 
 def test_middleware_returns_none_module_for_non_module_paths() -> None:
@@ -321,6 +405,7 @@ def test_middleware_adds_all_span_attributes() -> None:
         
         assert attrs["http.request.x_request_id"] == "req-xyz"
         assert attrs["http.request.module"] == "test"
+        assert attrs["service.module"] == "test"
         assert attrs["http.method"] == "GET"
         assert attrs["http.url.path"] == "/test/path"
 
